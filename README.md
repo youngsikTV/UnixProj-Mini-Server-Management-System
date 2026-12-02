@@ -9,7 +9,7 @@ UNIX 시스템 프로그래밍 기말 프로젝트. 여러 프로세스가 **pip
 | **supervisor** (`build/server`) | logger, monitor, backup을 `fork/exec`로 실행하고, 종료되면 SIGCHLD로 회수해 자동 재시작(최대 5회). ctl 명령을 FIFO로 받아 처리 |
 | **logger** | supervisor의 자식 프로세스. pipe로 받은 로그를 `server.log`에 기록 |
 | **monitor** (`build/monitor`) | 2초마다 CPU·메모리·load·프로세스 수를 수집해 공유 메모리에 기록. 임계값 초과 시 경고 로그 |
-| **backup** (`build/backup`) | `data/`를 `backup_out/`으로 증분 백업(크기·수정시각이 바뀐 파일만 복사). 스레드 풀로 병렬 복사 |
+| **backup** (`build/backup`) | `data/`를 `backup_out/`으로 증분 백업(크기·수정시각(나노초)·권한이 바뀐 파일만 복사). 스레드 풀로 병렬 복사 |
 | **ctl** (`build/ctl`) | 사용자 명령 도구. 상태 조회, 실시간 대시보드, 로그 보기, 즉시 백업, 종료 |
 
 ## 시스템 구성
@@ -35,7 +35,7 @@ UNIX 시스템 프로그래밍 기말 프로젝트. 여러 프로세스가 **pip
 
 | 단원 | 사용한 기능 |
 |---|---|
-| 파일 입출력·파일 다루기 | `open/read/write`, `stat`, `mkdir`, 파일 복사, 나노초 단위 수정시각 비교 |
+| 파일 입출력·파일 다루기 | `open/read/write`, `lstat`, `mkdir`, 파일 복사, `fchmod`, `utimensat`(권한·수정시각 보존), 나노초 단위 수정시각·권한 비교 |
 | 디렉터리 | `opendir/readdir`, 재귀 탐색 |
 | 시스템·프로세스 정보 | `sysinfo`, `uname`, `getpwuid`, `/proc/meminfo`, `times` |
 | 프로세스 생성과 실행 | `fork`, `exec`, `waitpid`, 자동 재시작 |
@@ -102,6 +102,20 @@ backup   [-s 원본] [-d 백업위치] [-i 주기(초)] [-t 스레드수(1~16)] 
 - backup 기본값: 원본 `data`, 대상 `backup_out`, 주기 30초, 스레드 4개
 - `SIGUSR1`을 받으면 즉시 백업, `SIGTERM`/`SIGINT`는 종료
 
+### 증분 백업의 변경 판정
+
+백업본이 없거나, 아래 중 하나라도 원본과 다르면 해당 파일을 복사합니다. 복사 후 백업본의 권한과 수정시각(나노초)을 원본과 똑같이 맞추므로 다음 실행에서는 건너뜁니다.
+
+| 비교 항목 | 설명 |
+|---|---|
+| 파일 종류 | 일반 파일이 아니면(디렉터리, 심볼릭 링크 등) 다시 처리 |
+| 권한 (`st_mode & 07777`) | `chmod`만 바뀌어도 복사 (BUG-001) |
+| 크기, 수정시각 초 단위 | 다르면 복사 |
+| 수정시각 나노초 | 0이어도 비교하여 복사 (BUG-002) |
+
+- 나노초 정밀도가 낮은 파일 시스템에 백업하는 경우에는 불필요한 재복사가 발생할 수 있습니다.
+- 파일 내용만 바뀌고 크기와 수정시각이 모두 그대로인 경우는 감지하지 않습니다.
+
 ## 사용 예
 
 ```bash
@@ -119,4 +133,24 @@ ls backup_out                   # b.txt 가 복사됨
 make test                       # 또는 ./scripts/test.sh
 ```
 
-빌드부터 supervisor 재시작, FIFO 명령, 공유 메모리, 증분 백업, 임계값 경고까지 통합 검사를 수행하고 `PASS / FAIL` 개수를 출력합니다.
+`scripts/test.sh`가 `make clean`과 `make`를 직접 수행한 뒤 통합 검사를 하고 `PASS / FAIL` 개수를 출력합니다.
+
+| 단계 | 검사 내용 |
+|---|---|
+| [1] 빌드 | 경고 없이 빌드되는지 |
+| [2] 서버 시작 | supervisor와 worker(logger/monitor/backup) 실행 |
+| [3] monitor | mmap 공유 메모리 생성과 값 갱신 |
+| [4] backup | 증분 백업(추가·수정·재실행 시 건너뜀) |
+| [4-1] ctl 화면 | `status` / `log` / `watch` 출력 |
+| [5] 자동 재시작 | worker를 강제 종료했을 때 supervisor가 다시 실행 |
+| [6] 종료와 정리 | `ctl stop` 후 프로세스·공유 메모리 정리, 서버 없을 때 `ctl`의 오류 코드 |
+| [7] 임계값 경고 | monitor 단독 실행 시 WARN 로그 (종료 후 로그 파일을 검사해 SIGPIPE 영향 제거, BUG-003) |
+| [8] backup 회귀 테스트 | 최초 백업의 내용·권한·mtime 보존, 권한 변경 감지(640→600, 600→644), 나노초 변경 감지(0↔비영, 비영→다른 비영), 변경 없을 때 중복 복사 방지, 스레드 1개/4개 결과 일치(파일 20개), 존재하지 않는 원본 경로와 스레드 수 범위(0/17) 오류 처리 |
+
+## 수정 이력 (버그 보고)
+
+| 번호 | 내용 | 수정 위치 |
+|---|---|---|
+| BUG-001 | `chmod`로 권한만 바뀐 파일을 증분 백업이 감지하지 못함 | `src/backup.c` (`needs_copy`) |
+| BUG-002 | 백업본 수정시각의 나노초가 0이면 나노초 비교를 생략해 같은 초 안의 수정을 놓침 | `src/backup.c` (`needs_copy`) |
+| BUG-003 | 테스트에서 `grep -q`가 파이프를 먼저 닫아 monitor가 SIGPIPE로 죽고 공유 메모리가 남음 | `scripts/test.sh` |
