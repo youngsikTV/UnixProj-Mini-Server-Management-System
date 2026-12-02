@@ -121,8 +121,109 @@ check "서버 없을 때 ctl 은 오류 코드 반환"  sh -c "! '$BIN/ctl' stat
 
 # ---- 7. monitor 임계값 경고 ------------------------------------------------
 echo "[7] monitor 임계값 경고 (단독 실행)"
-check "임계값을 넘으면 WARN 로그"           sh -c "timeout 3 '$BIN/monitor' -i 1 -m 1 -L 0.01 2>&1 | grep -q 'WARN.*임계값'"
+
+# BUG-003: Monitor 종료 후 로그를 검사하여 SIGPIPE 방지
+check "임계값을 넘으면 WARN 로그" sh -c '
+    timeout --preserve-status -k 2 3 "$1" -i 1 -m 1 -L 0.01 > "$2" 2>&1 &&
+    grep -q "WARN.*임계값" "$2"
+' sh "$BIN/monitor" "$WORK/monitor_standalone.log"
+
 check "monitor 종료 후 공유 메모리 삭제"    test ! -e /tmp/unixproj_monitor.shm
+
+# ---- 8. Backup regression ---------------------------------------------------
+echo "[8] backup 회귀 테스트"
+REG="$WORK/backup_regression"
+mkdir -p "$REG" || exit 1
+
+reg_time() { touch -m -d "2024-06-15 12:30:45.$2 +0900" "$1"; }
+reg_same() {
+    local a b
+    a=$(stat -c '%a %s %y' "$1") || return 1
+    b=$(stat -c '%a %s %y' "$2") || return 1
+    cmp -s "$1" "$2" && [ "$a" = "$b" ] || {
+        printf '불일치: %s / %s\n원본: %s\n백업: %s\n' "$1" "$2" "$a" "$b"; return 1;
+    }
+}
+reg_run() {
+    local d="$1" out="$2" t="$3" c="$4" s="$5" log="$1/backup.log"
+    "$BIN/backup" -s "$d/data" -d "$d/$out" -t "$t" -o > "$log" 2>&1 &&
+    grep -Fq "백업 완료: 복사 $c, 변경없음 $s," "$log" &&
+    grep -Fq '오류 0,' "$log" && grep -Fq "복사 스레드 ${t}개" "$log" || { cat "$log"; return 1; }
+}
+reg_prepare() {
+    local d="$1" mode="$2" ns="$3"
+    mkdir -p "$d/data" "$d/out" &&
+    printf 'Timestamp Test\n' > "$d/data/a.txt" &&
+    chmod "$mode" "$d/data/a.txt" && reg_time "$d/data/a.txt" "$ns" &&
+    [ "$(stat -c '%y' "$d/data/a.txt" | cut -d. -f2 | cut -d' ' -f1)" = "$ns" ] &&
+    reg_run "$d" out 4 1 0 && reg_same "$d/data/a.txt" "$d/out/a.txt"
+}
+reg_mode() {
+    local d="$1"
+    reg_prepare "$d" "$2" 123456789 && chmod "$3" "$d/data/a.txt" &&
+    reg_run "$d" out 4 1 0 && reg_same "$d/data/a.txt" "$d/out/a.txt"
+}
+reg_nsec() {
+    local d="$1"
+    reg_prepare "$d" 664 "$2" || return 1
+    if [ "$4" = yes ]; then printf 'Timestamp Next\n' > "$d/data/a.txt" || return 1; fi
+    reg_time "$d/data/a.txt" "$3" &&
+    [ "$(stat -c '%y' "$d/data/a.txt" | cut -d. -f2 | cut -d' ' -f1)" = "$3" ] &&
+    reg_run "$d" out 4 1 0 && reg_same "$d/data/a.txt" "$d/out/a.txt"
+}
+reg_skip() {
+    reg_prepare "$1" 664 "$2" && reg_run "$1" out 4 0 1 && reg_same "$1/data/a.txt" "$1/out/a.txt"
+}
+reg_threads() {
+    local d="$1" i f
+    mkdir -p "$d/data/sub" "$d/out1" "$d/out4" || return 1
+    for i in {1..20}; do
+        printf 'parallel file %s\n' "$i" > "$d/data/sub/f$i.txt" &&
+        chmod 640 "$d/data/sub/f$i.txt" && reg_time "$d/data/sub/f$i.txt" 123456789 || return 1
+    done
+    reg_run "$d" out1 1 20 0 && reg_run "$d" out4 4 20 0 &&
+    diff -r "$d/data" "$d/out1" && diff -r "$d/data" "$d/out4" || return 1
+    for f in "$d"/data/sub/*.txt; do
+        reg_same "$f" "$d/out1/sub/${f##*/}" && reg_same "$f" "$d/out4/sub/${f##*/}" || return 1
+    done
+}
+reg_missing() {
+    local d="$1" rc
+    mkdir -p "$d" || return 1
+    "$BIN/backup" -s "$d/missing" -d "$d/out" -o > "$d/backup.log" 2>&1
+    rc=$?
+    [ "$rc" -eq 1 ] && grep -Fq '원본 디렉터리를 찾을 수 없음' "$d/backup.log" && [ ! -e "$d/out" ]
+}
+reg_invalid_threads() {
+    local d="$1" rc t
+    mkdir -p "$d/data" || return 1
+    for t in 0 17; do
+        "$BIN/backup" -s "$d/data" -d "$d/out" -t "$t" -o > "$d/backup.log" 2>&1
+        rc=$?
+        [ "$rc" -eq 1 ] && grep -Fq '스레드 수는 1~16' "$d/backup.log" && [ ! -e "$d/out" ] || return 1
+    done
+}
+# 기존 통합 테스트 집계에 합산하고 실패 시 진단 출력
+reg_check() {
+    local desc="$1" output; shift
+    if output=$("$@" 2>&1); then
+        echo "  [PASS] $desc"; PASS=$((PASS + 1))
+    else
+        echo "  [FAIL] $desc"; FAIL=$((FAIL + 1))
+        [ -z "$output" ] || printf '%s\n' "$output"
+    fi
+}
+reg_check "최초 백업: 내용/권한/mtime 보존" reg_prepare "$REG/initial" 640 123456789
+reg_check "BUG-001: 권한 640 -> 600" reg_mode "$REG/mode_down" 640 600
+reg_check "BUG-001: 권한 600 -> 644" reg_mode "$REG/mode_up" 600 644
+reg_check "BUG-002: 나노초 0 -> 비영 및 변경 데이터 복사" reg_nsec "$REG/nsec_up" 000000000 123456789 yes
+reg_check "나노초 비영 -> 0" reg_nsec "$REG/nsec_down" 123456789 000000000 no
+reg_check "나노초 비영 -> 다른 비영" reg_nsec "$REG/nsec_change" 123456789 987654321 no
+reg_check "중복 복사 방지: 나노초 0" reg_skip "$REG/skip_zero" 000000000
+reg_check "중복 복사 방지: 나노초 비영" reg_skip "$REG/skip_nonzero" 123456789
+reg_check "스레드 1개/4개: 파일 20개 복사 결과 일치" reg_threads "$REG/threads"
+reg_check "존재하지 않는 원본 경로: 오류 반환" reg_missing "$REG/missing"
+reg_check "스레드 수 범위 초과(0/17): 오류 반환" reg_invalid_threads "$REG/invalid_threads"
 
 # ---- 요약 ------------------------------------------------------------------
 echo
