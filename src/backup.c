@@ -148,11 +148,18 @@ static int needs_copy(const char *dst, const struct stat *st)
         return 1;
     if (!S_ISREG(ds.st_mode))
         return 1;
+/* ch3: BUG-001 파일 접근 권한 변경 감지 */
+    if ((ds.st_mode & 07777) != (st->st_mode & 07777))
+	return 1;
     if (ds.st_size != st->st_size || ds.st_mtim.tv_sec != st->st_mtim.tv_sec)
         return 1;
-    /* 같은 초 안에 같은 크기로 수정된 파일도 잡아내기 위해 나노초까지 비교한다.
-     * 단, 백업 위치의 파일 시스템이 나노초를 저장하지 못하면(nsec 가 0) 비교를 생략한다. */
-    return ds.st_mtim.tv_nsec != 0 && ds.st_mtim.tv_nsec != st->st_mtim.tv_nsec;
+    /* 같은 초 안에 같은 크기로 수정된 파일도
+ * 감지하기 위해 나노초까지 비교한다.
+ * ch3: BUG-002 나노초가 0인 경우에도 비교한다.
+ * 나노초 정밀도가 낮은 파일 시스템에서는
+ * 불필요한 재복사가 발생할 수 있다. */
+
+    return ds.st_mtim.tv_nsec != st->st_mtim.tv_nsec;
 }
 
 /*
